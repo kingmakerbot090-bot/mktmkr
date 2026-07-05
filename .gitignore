@@ -1,0 +1,17 @@
+# Secrets — never commit (CLAUDE.md guardrail)
+.env
+.kite_token.json
+
+# Local data / artifacts
+scanner.db
+scanner.db-wal
+scanner.db-shm
+.instruments_nse.json
+watchlist.csv
+brain_watchlist.csv
+scan_run.log
+
+# Python
+.venv/
+__pycache__/
+*.pyc

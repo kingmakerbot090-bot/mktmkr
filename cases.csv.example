@@ -1,0 +1,16 @@
+# Backtest cases for the manipulation scanner.
+# Copy this file to `cases.csv` and fill in real SEBI manipulation-order names.
+#
+# ticker      = NSE trading symbol (EQ series), as it appears in bhavcopy
+# event_date  = date the run-up / pump became obvious per the SEBI order
+#               (YYYY-MM-DD). The scanner is checked for a flag BEFORE this.
+#
+# Then populate candles from bhavcopy (no Kite token needed), e.g. in a shell:
+#   from datetime import date
+#   import db, backtest
+#   conn = db.connect(); db.init_db(conn)
+#   backtest.populate_from_bhavcopy(["TICKER1","TICKER2"], "2023-01-01", "2023-12-31", conn)
+# ...then run:  python backtest.py
+ticker,event_date
+# TICKER1,2023-06-15
+# TICKER2,2022-11-02
