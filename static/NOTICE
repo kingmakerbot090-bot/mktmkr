@@ -1,0 +1,11 @@
+This project bundles TradingView Lightweight Charts™ for local dashboard rendering.
+
+  TradingView Lightweight Charts™ v5.2.0
+  Copyright (c) 2026 TradingView, Inc.
+  Licensed under the Apache License, Version 2.0
+  https://www.apache.org/licenses/LICENSE-2.0
+  Source: https://github.com/tradingview/lightweight-charts
+
+Vendored file: static/lightweight-charts.standalone.production.js (pre-built
+standalone bundle, unmodified). The library's attributionLogo option is left
+ENABLED on every chart to satisfy the attribution requirement.

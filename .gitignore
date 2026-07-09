@@ -7,9 +7,14 @@ scanner.db
 scanner.db-wal
 scanner.db-shm
 .instruments_nse.json
+.nifty500.json
 watchlist.csv
 brain_watchlist.csv
+structural_watchlist.csv
+volscan_results.json
 scan_run.log
+structural_ingest.log
+dashboard.log
 
 # Python
 .venv/

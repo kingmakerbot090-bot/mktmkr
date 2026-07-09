@@ -123,7 +123,8 @@ CREATE TABLE IF NOT EXISTS stock_state (
     entered_state_ts      INTEGER,                 -- epoch s this state was entered
     last_update_ts        INTEGER,                 -- epoch s of last touch
     days_in_state         INTEGER DEFAULT 0,       -- persistence in current state
-    decay_clock           INTEGER DEFAULT 0        -- days below floor (-> EXPIRED)
+    decay_clock           INTEGER DEFAULT 0,       -- days below floor (-> EXPIRED)
+    structural_json       TEXT                     -- operability evidence, SEPARATE
 );
 CREATE INDEX IF NOT EXISTS idx_stock_state_state ON stock_state(state);
 
@@ -138,6 +139,54 @@ CREATE TABLE IF NOT EXISTS state_transitions (
     ts          INTEGER NOT NULL                   -- epoch s
 );
 CREATE INDEX IF NOT EXISTS idx_transitions_symbol ON state_transitions(symbol, ts);
+
+-- Structural / ownership layer (STRUCTURAL_MVP). Quarterly shareholding from
+-- filings (screener.in / NSE). STALE BY DESIGN between quarters — every row is
+-- quarter-tagged; never present as current-day fact. Feeds the operability gate.
+CREATE TABLE IF NOT EXISTS shareholding (
+    symbol                 TEXT    NOT NULL,
+    quarter                TEXT    NOT NULL,     -- 'YYYY-MM' quarter-end (Mar->03)
+    promoter_pct           REAL,
+    promoter_pledge_pct    REAL,
+    fii_pct                REAL,
+    dii_pct                REAL,
+    public_pct             REAL,
+    n_public_shareholders  INTEGER,
+    free_float_pct         REAL,                 -- 100 - promoter_pct
+    source                 TEXT,                 -- 'screener' | 'nse'
+    fetched_ts             INTEGER,
+    PRIMARY KEY (symbol, quarter)
+);
+CREATE INDEX IF NOT EXISTS idx_shareholding_symbol ON shareholding(symbol, quarter);
+
+-- Corporate events (announcements + corporate actions), keyword-classified.
+-- One ingestion, two consumers: the catalyst gate (later) reads this too.
+CREATE TABLE IF NOT EXISTS corp_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol      TEXT    NOT NULL,
+    event_date  TEXT,                            -- ISO 'YYYY-MM-DD'
+    category    TEXT,   -- PREF_ALLOTMENT|WARRANTS|RESULTS|ORDER_WIN|NAME_CHANGE|BONUS_SPLIT|OTHER
+    headline    TEXT,
+    url         TEXT,
+    source      TEXT,
+    fetched_ts  INTEGER,
+    UNIQUE(symbol, event_date, category, headline)
+);
+CREATE INDEX IF NOT EXISTS idx_corp_events_symbol ON corp_events(symbol, event_date);
+
+CREATE TABLE IF NOT EXISTS bulk_block_deals (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol      TEXT    NOT NULL,
+    deal_date   TEXT,                            -- ISO 'YYYY-MM-DD'
+    deal_type   TEXT,                            -- BULK_BUY|BULK_SELL|BLOCK_BUY|BLOCK_SELL
+    client_name TEXT,
+    qty         INTEGER,
+    price       REAL,
+    source      TEXT,
+    fetched_ts  INTEGER,
+    UNIQUE(symbol, deal_date, deal_type, client_name, qty, price)
+);
+CREATE INDEX IF NOT EXISTS idx_deals_symbol ON bulk_block_deals(symbol, deal_date);
 """
 
 # Columns the candles table accepts from an incoming DataFrame.
@@ -214,6 +263,7 @@ def _migrate(c: sqlite3.Connection) -> None:
     """
     _add_missing_columns(c, "ticks", _TICK_TEMPORAL_COLS)
     _add_missing_columns(c, "alerts", _ALERT_EXTRA_COLS)
+    _add_missing_columns(c, "stock_state", [("structural_json", "TEXT")])
     c.execute("CREATE INDEX IF NOT EXISTS idx_alerts_type_symbol "
               "ON alerts(alert_type, symbol)")
 
@@ -363,7 +413,7 @@ BRAIN_STATES = ("CANDIDATE", "WATCHING", "FLAGGED", "COOLING", "EXPIRED")
 _STATE_FIELDS = [
     "symbol", "state", "confidence", "eod_score", "eod_signature_json",
     "live_last_confirm_ts", "live_evidence_json", "entered_state_ts",
-    "last_update_ts", "days_in_state", "decay_clock",
+    "last_update_ts", "days_in_state", "decay_clock", "structural_json",
 ]
 
 
@@ -490,6 +540,88 @@ def get_transitions(
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Structural / shareholding store (STRUCTURAL_MVP, Phase 1)
+# ---------------------------------------------------------------------------
+
+_SHAREHOLDING_FIELDS = [
+    "symbol", "quarter", "promoter_pct", "promoter_pledge_pct", "fii_pct",
+    "dii_pct", "public_pct", "n_public_shareholders", "free_float_pct",
+    "source", "fetched_ts",
+]
+
+
+def upsert_shareholding(row: Mapping[str, Any], conn: sqlite3.Connection | None = None) -> None:
+    """Insert/replace one quarterly shareholding row (PK symbol, quarter)."""
+    cols = [c for c in _SHAREHOLDING_FIELDS if c in row]
+    if "symbol" not in cols or "quarter" not in cols:
+        raise ValueError("shareholding row needs 'symbol' and 'quarter'")
+    placeholders = ", ".join("?" for _ in cols)
+    updates = ", ".join(f"{c}=excluded.{c}" for c in cols
+                        if c not in ("symbol", "quarter"))
+    sql = f"INSERT INTO shareholding ({', '.join(cols)}) VALUES ({placeholders})"
+    if updates:
+        sql += f" ON CONFLICT(symbol, quarter) DO UPDATE SET {updates}"
+    with _maybe_conn(conn) as c:
+        c.execute(sql, [row[col] for col in cols])
+
+
+def get_shareholding(symbol: str, conn: sqlite3.Connection | None = None) -> list[dict]:
+    """All stored quarters for a symbol, oldest-first."""
+    with _maybe_conn(conn) as c:
+        rows = c.execute(
+            "SELECT * FROM shareholding WHERE symbol = ? ORDER BY quarter", (symbol,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def latest_shareholding_quarter(conn: sqlite3.Connection | None = None) -> str | None:
+    with _maybe_conn(conn) as c:
+        row = c.execute("SELECT MAX(quarter) AS q FROM shareholding").fetchone()
+        return row["q"] if row and row["q"] else None
+
+
+def shareholding_symbols(conn: sqlite3.Connection | None = None) -> list[str]:
+    with _maybe_conn(conn) as c:
+        return [r[0] for r in c.execute(
+            "SELECT DISTINCT symbol FROM shareholding ORDER BY symbol").fetchall()]
+
+
+def insert_corp_event(row: Mapping[str, Any], conn: sqlite3.Connection | None = None) -> bool:
+    """Append one corporate event (deduped). True if a new row was written."""
+    fields = ["symbol", "event_date", "category", "headline", "url", "source", "fetched_ts"]
+    cols = [f for f in fields if f in row]
+    placeholders = ", ".join("?" for _ in cols)
+    sql = f"INSERT OR IGNORE INTO corp_events ({', '.join(cols)}) VALUES ({placeholders})"
+    with _maybe_conn(conn) as c:
+        return c.execute(sql, [row[col] for col in cols]).rowcount > 0
+
+
+def insert_deal(row: Mapping[str, Any], conn: sqlite3.Connection | None = None) -> bool:
+    """Append one bulk/block deal (deduped). True if a new row was written."""
+    fields = ["symbol", "deal_date", "deal_type", "client_name", "qty", "price",
+              "source", "fetched_ts"]
+    cols = [f for f in fields if f in row]
+    placeholders = ", ".join("?" for _ in cols)
+    sql = f"INSERT OR IGNORE INTO bulk_block_deals ({', '.join(cols)}) VALUES ({placeholders})"
+    with _maybe_conn(conn) as c:
+        return c.execute(sql, [row[col] for col in cols]).rowcount > 0
+
+
+def get_corp_events(symbol: str, conn: sqlite3.Connection | None = None) -> list[dict]:
+    with _maybe_conn(conn) as c:
+        return [dict(r) for r in c.execute(
+            "SELECT * FROM corp_events WHERE symbol = ? ORDER BY event_date DESC",
+            (symbol,)).fetchall()]
+
+
+def get_deals(symbol: str, conn: sqlite3.Connection | None = None) -> list[dict]:
+    with _maybe_conn(conn) as c:
+        return [dict(r) for r in c.execute(
+            "SELECT * FROM bulk_block_deals WHERE symbol = ? ORDER BY deal_date DESC",
+            (symbol,)).fetchall()]
 
 
 if __name__ == "__main__":
